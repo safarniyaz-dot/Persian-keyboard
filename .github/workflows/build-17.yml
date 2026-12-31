@@ -1,0 +1,79 @@
+name: Build APK
+
+# Put this file at .github/workflows/build.yml and upload the project .zip (any file name) to the repo root.
+# The workflow finds the zip by itself, unpacks it, locates the project folder and builds the APK.
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unzip the project (any zip name)
+        run: |
+          set -e
+          SRC="$RUNNER_TEMP/src"
+          rm -rf "$SRC"; mkdir -p "$SRC"
+          ZIP="$(find . -maxdepth 2 -iname '*.zip' -not -path './.git/*' | head -n 1)"
+          if [ -n "$ZIP" ]; then
+            echo "Using zip: $ZIP"
+            unzip -q "$ZIP" -d "$SRC"
+          else
+            echo "No zip found, using the repository files"
+            cp -r . "$SRC"
+          fi
+          SETTINGS="$(find "$SRC" -name 'settings.gradle.kts' -not -path '*/.git/*' | awk '{ print length, $0 }' | sort -n | head -n 1 | cut -d' ' -f2-)"
+          test -n "$SETTINGS" || { echo "settings.gradle.kts not found in the zip"; exit 1; }
+          PROJ="$(dirname "$SETTINGS")"
+          echo "Project folder: $PROJ"
+          echo "PROJ=$PROJ" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      # Text-to-speech runtime (sherpa-onnx). Voices and recognizers are downloaded inside the app.
+      - name: Download sherpa-onnx libraries
+        run: bash "$PROJ/scripts/download_libs.sh"
+
+      # Telegram's TinyASR recognizer (Rust) -> libtinyasr.so for arm64. Optional: if it fails,
+      # the app still builds and simply offers the other engines.
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Build Telegram TinyASR library
+        continue-on-error: true
+        run: |
+          cargo install cargo-ndk --locked
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/dkaraush/tinyasr "$RUNNER_TEMP/tinyasr"
+          cd "$RUNNER_TEMP/tinyasr"
+          git fetch --depth 1 origin c2e03f26442ab2e4b9e14c3919a85eede2f86d84 && git checkout c2e03f26442ab2e4b9e14c3919a85eede2f86d84
+          git sparse-checkout set src include
+          JNI="$PROJ/app/src/main/jniLibs"
+          cargo ndk -t arm64-v8a -o "$JNI" rustc --release --lib --features c-api --crate-type cdylib
+          if [ ! -f "$JNI/arm64-v8a/libtinyasr.so" ]; then
+            mkdir -p "$JNI/arm64-v8a"
+            cp target/aarch64-linux-android/release/libtinyasr.so "$JNI/arm64-v8a/"
+          fi
+          ls -lh "$JNI/arm64-v8a/"
+
+      - name: Build debug APK
+        working-directory: ${{ env.PROJ }}
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: persian-voice-keyboard-debug
+          path: ${{ env.PROJ }}/app/build/outputs/apk/debug/*.apk
+          compression-level: 0
